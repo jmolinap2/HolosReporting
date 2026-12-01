@@ -263,3 +263,4 @@ ReportTests/Schemas/*.xsd
 
 # BenchmarkDotNet output
 BenchmarkDotNet.Artifacts/
+.vscode/settings.json
