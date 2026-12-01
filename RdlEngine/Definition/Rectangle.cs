@@ -17,6 +17,7 @@ namespace Majorsilence.Reporting.Rdl
 		bool _PageBreakAtEnd;		// Indicates the report should page break at the end of the rectangle.		
 		PageBreakDefn _PageBreak;	// RDL 2008+ PageBreak: Disabled and ResetPageNumber besides the location
 		bool _KeepTogether;			// Indicates the rectangle should be kept on one page if it can be.
+		bool _AtBottomOfPage;		// its table row prints at the foot of the page; see AtBottomOfPageOf
 		bool _DrawBeneath;			// drawn beneath what follows it, taking no room; see DrawBeneathOf
 
 		// constructor that doesn't process syntax
@@ -67,6 +68,7 @@ namespace Majorsilence.Reporting.Rdl
 			}
 
 			_DrawBeneath = DrawBeneathOf(Custom);
+			_AtBottomOfPage = AtBottomOfPageOf(Custom);
 		}
 
 		// <Custom><DrawBeneath>true</DrawBeneath></Custom> asks that a rectangle be drawn beneath
@@ -82,6 +84,23 @@ namespace Majorsilence.Reporting.Rdl
 			foreach (XmlNode xNode in custom.CustomXmlNode.ChildNodes)
 			{
 				if (xNode.Name == "DrawBeneath")
+					return string.Equals(xNode.InnerText.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+			}
+			return false;
+		}
+
+		// <Custom><PrintAtBottomOfPage>true</PrintAtBottomOfPage></Custom> on the Rectangle that is
+		// all a table row holds asks that the row print at the foot of the page it falls on, and
+		// not straight under the row before it: it is moved down so that it and the rows after
+		// it in its header, footer or details end at the bottom of the page (above the table's
+		// FooterRowsAtBottomOfPage, where it has those). See TableRows.PlaceAtBottom.
+		private static bool AtBottomOfPageOf(Custom custom)
+		{
+			if (custom == null)
+				return false;
+			foreach (XmlNode xNode in custom.CustomXmlNode.ChildNodes)
+			{
+				if (xNode.Name == "PrintAtBottomOfPage")
 					return string.Equals(xNode.InnerText.Trim(), "true", StringComparison.OrdinalIgnoreCase);
 			}
 			return false;
@@ -111,7 +130,22 @@ namespace Majorsilence.Reporting.Rdl
 			}
 		}
 
+		internal override bool IsDocumentMapContainer => true;
+
 		async override internal Task RunPage(Pages pgs, Row row)
+		{
+			int documentMap = await BeginDocumentMap(pgs.Report, row).ConfigureAwait(false);
+			try
+			{
+				await RunPageContents(pgs, row).ConfigureAwait(false);
+			}
+			finally
+			{
+				EndDocumentMap(pgs.Report, documentMap);
+			}
+		}
+
+		private async Task RunPageContents(Pages pgs, Row row)
 		{
 			Report r = pgs.Report;
             bool bHidden = await IsHidden(r, row).ConfigureAwait(false);
@@ -212,41 +246,76 @@ namespace Majorsilence.Reporting.Rdl
         // sides and the bottom border below its last item. Returns where the items below the rectangle
         // are placed from on the page its items ended on: the bottom of the piece there or, when the
         // items ended by breaking onto a page that holds none of them, that page's offset, as a table
-        // that ends with a page break leaves it.
+        // that ends with a page break leaves it. When none of its items stayed on its first page, the
+        // rectangle starts on the page its first item moved to, top border and background included,
+        // rather than print empty on the first page, past its bottom and under the footer (#709).
         internal static float SplitAcrossPages(Pages pgs, int pageIndex, System.Collections.Generic.List<int> itemsBefore, PageRectangle pr)
         {
-            GrowToContents(pgs[pageIndex], itemsBefore[0], pr);
+            int lastIndex = IndexOf(pgs, pgs.CurrentPage);
+            Page firstPage = pgs[pageIndex];
+            bool moveBox = itemsBefore[0] >= firstPage.Count && !firstPage.IsBeneath(pr)
+                && HoldsItemsAfter(pgs, pageIndex, lastIndex, itemsBefore);
+            if (moveBox)
+                firstPage.RemoveObject(pr);
+            else
+                GrowToContents(firstPage, itemsBefore[0], pr);
             var bottomBorder = pr.SI.BStyleBottom;
             pr.SI = (StyleInfo)pr.SI.Clone();
             pr.SI.BStyleBottom = BorderStyleEnum.None;
 
-            int lastIndex = IndexOf(pgs, pgs.CurrentPage);
             float end = pgs[lastIndex].YOffset;
             PageRectangle lastPiece = pr;
             for (int i = pageIndex + 1; i <= lastIndex; i++)
             {
                 Page q = pgs[i];
-                int first = i - pageIndex < itemsBefore.Count ? itemsBefore[i - pageIndex] : 0;
+                int first = FirstItemOn(i, pageIndex, itemsBefore);
                 if (first >= q.Count)
                     continue;
                 var (top, itemsBottom) = ItemsBounds(q, first);
-                var piece = (PageRectangle)pr.Clone();
-                piece.SI = (StyleInfo)pr.SI.Clone();
-                piece.SI.BStyleTop = BorderStyleEnum.None;
-                piece.SI.BStyleBottom = BorderStyleEnum.None;
-                piece.SI.BackgroundImage = null;
+                PageRectangle piece;
+                if (moveBox)
+                {
+                    piece = pr;             // the rectangle itself starts here
+                    moveBox = false;
+                }
+                else
+                {
+                    piece = (PageRectangle)pr.Clone();
+                    piece.SI = (StyleInfo)pr.SI.Clone();
+                    piece.SI.BStyleTop = BorderStyleEnum.None;
+                    piece.SI.BStyleBottom = BorderStyleEnum.None;
+                    piece.SI.BackgroundImage = null;
+                }
+                float x = pr.X, w = pr.W;
                 q.InsertObject(piece);      // behind the items it holds
                 piece.ItemNumber = -1;      // and stays behind them when the page is sorted
-                piece.X = pr.X;
+                piece.X = x;
                 piece.Y = top;
-                piece.W = pr.W;
+                piece.W = w;
                 piece.H = itemsBottom - top;
+                if (piece.SI.BackgroundImage != null)
+                    piece.SI.BackgroundImage.H = piece.H;
                 lastPiece = piece;
                 if (i == lastIndex)
                     end = piece.Y + piece.H;
             }
             lastPiece.SI.BStyleBottom = bottomBorder;   // the last piece drawn closes the rectangle
             return end;
+        }
+
+        // The index of the rectangle's first item on page i: on a page that existed before its
+        // items ran, the page's count then; on a page they added, the first one.
+        private static int FirstItemOn(int i, int pageIndex, System.Collections.Generic.List<int> itemsBefore)
+            => i - pageIndex < itemsBefore.Count ? itemsBefore[i - pageIndex] : 0;
+
+        private static bool HoldsItemsAfter(Pages pgs, int pageIndex, int lastIndex, System.Collections.Generic.List<int> itemsBefore)
+        {
+            for (int i = pageIndex + 1; i <= lastIndex; i++)
+            {
+                if (FirstItemOn(i, pageIndex, itemsBefore) < pgs[i].Count)
+                    return true;
+            }
+            return false;
         }
 
         private static (float Top, float Bottom) ItemsBounds(Page p, int first)
@@ -310,6 +379,11 @@ namespace Majorsilence.Reporting.Rdl
 		{
 			get { return  _KeepTogether; }
 			set {  _KeepTogether = value; }
+		}
+
+		internal bool AtBottomOfPage
+		{
+			get { return  _AtBottomOfPage; }
 		}
 
 		internal bool DrawBeneath

@@ -35,6 +35,7 @@ namespace Majorsilence.Reporting.Rdl
 		string _CSS;				// when ASP we put the CSS into a string
 		string _JavaScript;			//     as well as any required javascript
 		int _SkipMatrixCols=0;		// # of matrix columns to skip
+		HtmlDocumentMap _map;		// the table of contents, when Report.HtmlDocumentMap asks for one
 
 		public RenderHtml(Report rep, IStreamGen sg)
 		{
@@ -95,7 +96,35 @@ namespace Majorsilence.Reporting.Rdl
 
 		public void Start()		
 		{
+			if (r.HtmlDocumentMap)
+				_map = new HtmlDocumentMap(_Prefix);
 			return;
+		}
+
+		// The id of the anchor for what is written next for ri, or null when no document-map label
+		// points at it. ownLabel: ri's own label counts (a container's points at what it holds).
+		private async Task<string> DocumentMapAnchorId(ReportItem ri, Row row, bool ownLabel = true)
+		{
+			if (_map == null)
+				return null;
+			return await _map.Anchor(r, ri, row, ownLabel).ConfigureAwait(false);
+		}
+
+		// An empty anchor written before ri: in a grid it takes ri's grid area, so it neither
+		// shifts the items nor takes a cell of its own.
+		private string DocumentMapAnchor(ReportItem ri, string id)
+		{
+			if (id == null)
+				return "";
+			GridLayout grid = GridContaining(ri);
+			return grid == null
+				? string.Format("<a id='{0}'></a>", id)
+				: string.Format("<a id='{0}' style=\"{1}align-self: start; justify-self: start;\"></a>", id, grid.Placement(ri));
+		}
+
+		private async Task WriteDocumentMapAnchor(ReportItem ri, Row row)
+		{
+			tw.Write(DocumentMapAnchor(ri, await DocumentMapAnchorId(ri, row).ConfigureAwait(false)));
 		}
 
 		// Output to a single in-memory stream has no place to put sibling image files
@@ -396,6 +425,58 @@ function findObject(id) {
 			}
 
 			return result;
+		}
+
+		// A textbox with a UserSort (interactive sort, #636): a link that shows the direction it
+		// sorts in now (up, down, or both when it does not) and, followed, asks the host to render
+		// the report again sorted the next way: Report.UserSortUrl plus rs:SortId, rs:SortDirection
+		// and rs:SortState (the sorts already applied). A shift-click adds rs:SortAdditive=true, to
+		// add the sort to those rather than replace them. Null when the textbox has no usable UserSort.
+		private string UserSortLink(Textbox tb)
+		{
+			UserSort us = tb.UserSort;
+			if (us == null || us.SortExpression == null || tb.Name == null)
+				return null;
+
+			string key = us.Key;
+			UserSortState state = r.UserSort;
+			UserSortDirection current = state?.GetDirection(key) ?? UserSortDirection.None;
+			UserSortDirection next = current == UserSortDirection.Ascending ? UserSortDirection.Descending : UserSortDirection.Ascending;
+
+			string url = r.UserSortUrl ?? "";
+			var href = new StringBuilder(url);
+			if (url.IndexOf('?') < 0)
+				href.Append('?');
+			else if (!url.EndsWith("?") && !url.EndsWith("&"))
+				href.Append('&');
+			href.Append(UserSortState.SortIdParameter).Append('=').Append(Uri.EscapeDataString(key));
+			href.Append('&').Append(UserSortState.SortDirectionParameter).Append('=').Append(next.ToString());
+			string sorted = state?.ToString();
+			if (!string.IsNullOrEmpty(sorted))
+				href.Append('&').Append(UserSortState.SortStateParameter).Append('=').Append(Uri.EscapeDataString(sorted));
+
+			string glyph, label;
+			switch (current)
+			{
+				case UserSortDirection.Ascending:
+					glyph = "&#x25B2;";		// up triangle
+					label = "Sorted ascending; sort descending";
+					break;
+				case UserSortDirection.Descending:
+					glyph = "&#x25BC;";		// down triangle
+					label = "Sorted descending; sort ascending";
+					break;
+				default:
+					glyph = "&#x21C5;";		// up and down arrows
+					label = "Sort ascending";
+					break;
+			}
+
+			return string.Format(
+				"<a class=\"rdl-usersort\" data-sort-direction=\"{0}\" href=\"{1}\" title=\"{2}\" aria-label=\"{2}\" style=\"text-decoration:none;margin-left:0.3em\""
+				+ " onclick=\"if(event.shiftKey){{location.href=this.href+'&amp;{3}=true';return false;}}\">{4}</a>",
+				current.ToString().ToLowerInvariant(), System.Net.WebUtility.HtmlEncode(href.ToString()), label,
+				UserSortState.SortAdditiveParameter, glyph);
 		}
 
 		private string Bookmark(string bm, string t)
@@ -845,14 +926,14 @@ function findObject(id) {
 			}
 
 			// Always want an HTML body - even if report doesn't have a body stmt
+			if (!this._Asp)
+				ftw.Write(bodyCssId != null ? string.Format("<body id='{0}'>", bodyCssId) : "<body>");
+			if (_map != null && _map.Count > 0)
+				_map.Write(ftw);		// the table of contents goes before the report
 			if (this._Asp)
-			{
 				ftw.WriteLine("<table style=\"position: relative;\">");
-			}
-			else if (bodyCssId != null)
-				ftw.WriteLine(@"<body id='{0}'><table>", bodyCssId);
 			else
-				ftw.WriteLine("<body><table>");
+				ftw.WriteLine("<table>");
 
 			foreach (ReadOnlyMemory<char> chunk in tw.GetStringBuilder().GetChunks())	// not copied into one (large object heap) string first
 				ftw.Write(chunk.Span);
@@ -930,6 +1011,16 @@ function findObject(id) {
 				// handle any specified actions
 				t = await Action(tb.Action, row, t, await tb.ToolTipValue(r, row).ConfigureAwait(false)).ConfigureAwait(false);
 			}
+			// an interactive sort header: its text, then the sort link (not inside an action's link)
+			string sortLink = UserSortLink(tb);
+			if (sortLink != null)
+				t = t + sortLink;
+
+			// a document-map label points at the text: the anchor goes inside the cell or box with it
+			string anchorId = await DocumentMapAnchorId(tb, row).ConfigureAwait(false);
+			if (anchorId != null)
+				t = string.Format("<a id='{0}'></a>", anchorId) + t;
+
 			// determine if we're in a tablecell
 			Type tp = tb.Parent.Parent.GetType();
 			bool bCell;
@@ -972,6 +1063,12 @@ function findObject(id) {
 		{
 			if (noRowsMsg == null)
 				noRowsMsg = "";
+			if (_map != null)	// the message is what the data region's label points at
+			{
+				string anchorId = await DocumentMapAnchorId(d, null, false).ConfigureAwait(false);
+				if (anchorId != null)
+					noRowsMsg = string.Format("<a id='{0}'></a>", anchorId) + noRowsMsg;
+			}
 
 			bool bTableCell = d.Parent.Parent.GetType() == typeof(TableCell);
 
@@ -993,6 +1090,8 @@ function findObject(id) {
 		// Lists
 		public async Task<bool> ListStart(List l, Row r)
 		{
+			if (_map != null)
+				await _map.BeginItem(this.r, l, r).ConfigureAwait(false);
 			// identifiy reportitem it if necessary
 			string bookmark = await l.BookmarkValue(this.r, r).ConfigureAwait(false);
 			if (bookmark != null)	//
@@ -1010,6 +1109,7 @@ function findObject(id) {
 			string bookmark = await l.BookmarkValue(this.r, r).ConfigureAwait(false);
 			if (bookmark != null)
 				tw.WriteLine("</div>");
+			_map?.End();
 		}
 
 		public async Task ListEntryBegin(List l, Row r)
@@ -1017,10 +1117,13 @@ function findObject(id) {
 			string cssName = await CssAdd(l.Style, l, r, true).ConfigureAwait(false);	// get the style name for this item; force to be relative
 			tw.WriteLine();
 			tw.WriteLine("<div class={0}>", cssName);
+			if (_map != null)	// an entry of a grouped list is an instance of its group
+				await _map.BeginGroup(this.r, l.Grouping, r).ConfigureAwait(false);
 		}
 
 		public void ListEntryEnd(List l, Row r)
 		{
+			_map?.End();
 			tw.WriteLine();
 			tw.WriteLine("</div>");
 		}
@@ -1028,6 +1131,8 @@ function findObject(id) {
 		// Tables					// Report item table
 		public async Task<bool> TableStart(Table t, Row row)
 		{
+			if (_map != null)
+				await _map.BeginItem(r, t, row).ConfigureAwait(false);
 			string cssName = await CssAdd(t.Style, t, row).ConfigureAwait(false);	// get the style name for this item
 
 			// Determine if report custom defn want this table to be sortable
@@ -1056,6 +1161,11 @@ function findObject(id) {
 				t.Details.TableRows == null || t.Details.TableRows.Items.Count != 1)		
 				return false;	// can't have tableGroups; must have 1 detail row
 
+			// A UserSort on any of its textboxes sorts it on the server instead (#636): the
+			// client-side sort from the Custom element is only the fallback for tables without one.
+			if (HasUserSort(t))
+				return false;
+
 			// Determine if report custom defn want this table to be sortable
 			bool bReturn = false;
 			if (t.Custom != null)
@@ -1076,12 +1186,27 @@ function findObject(id) {
 			return bReturn;
 		}
 
+		// True when a textbox in the table has a UserSort.
+		static bool HasUserSort(Table t)
+		{
+			var sorts = t.OwnerReport.UserSorts;
+			if (sorts == null)
+				return false;
+			foreach (UserSort us in sorts)
+			{
+				if (us.SortExpression != null && UserSort.RegionOf(us.Textbox) == t)
+					return true;
+			}
+			return false;
+		}
+
 		public async Task TableEnd(Table t, Row row)
 		{
 			string bookmark = await t.BookmarkValue(r, row).ConfigureAwait(false);
 			if (bookmark != null)
 				tw.WriteLine("</div>"); 
 			tw.WriteLine("</table>");
+			_map?.End();
 			return;
 		}
  
@@ -1117,6 +1242,8 @@ function findObject(id) {
 
 		public async Task TableRowStart(TableRow tr, Row row)
 		{
+			if (_map != null)	// the groups begun since the last row take their labels from this one
+				await _map.ResolveGroups(r, row).ConfigureAwait(false);
 			tw.Write("\t<tr");
 			ReportLink rl = tr.Parent.Parent;
 			Visibility v=null;
@@ -1321,6 +1448,8 @@ function findObject(id) {
 
         public async Task<bool> MatrixStart(Matrix m, MatrixCellEntry[,] matrix, Row r, int headerRows, int maxRows, int maxCols)				// called first
 		{
+			if (_map != null)
+				await _map.BeginItem(this.r, m, r).ConfigureAwait(false);
 			string bookmark = await m.BookmarkValue(this.r, r).ConfigureAwait(false);
 			if (bookmark != null)
 				tw.WriteLine("<div id=\"{0}\">", bookmark);		// can't use the table id since we're using for css style
@@ -1342,8 +1471,11 @@ function findObject(id) {
 			{
 				if (_SkipMatrixCols == 0)
 					tw.Write("<td>");
+				_matrixRowGroupLabels.Push(-1);
 				return;
 			}
+
+			_matrixRowGroupLabels.Push(_map == null ? -1 : await MatrixRowGroupStart(m, ri, r).ConfigureAwait(false));
 
 			string cssName = await CssAdd(ri.Style, ri, r, false, h, w).ConfigureAwait(false);	// get the style name for this item
 
@@ -1373,6 +1505,8 @@ function findObject(id) {
 
 		public Task MatrixCellEnd(Matrix m, ReportItem ri, int row, int column, Row r)
 		{
+			if (_matrixRowGroupLabels.Count > 0)
+				_map?.DropPendingFrom(_matrixRowGroupLabels.Pop());
 			if (_SkipMatrixCols == 0)
 				tw.Write("</td>");
 			else if (_SkipMatrixCols < 0)
@@ -1383,6 +1517,34 @@ function findObject(id) {
 			else
 				_SkipMatrixCols--;
 			return Task.CompletedTask;
+		}
+
+		// Where a matrix row group label queued at each open matrix cell waits (-1 for none), so
+		// one the cell wrote nothing for is dropped at its end. A stack: a cell can hold a matrix.
+		readonly System.Collections.Generic.Stack<int> _matrixRowGroupLabels = new System.Collections.Generic.Stack<int>();
+
+		// A 2005 matrix's dynamic row header cell is the start of an instance of its row grouping,
+		// and r is the instance's first row: the instance's document-map label goes on what the
+		// cell writes. Column groups are not in the document map (an instance of one runs down
+		// every row), as in the paged document map. A Tablix run as a pivot is not handled here:
+		// its row headers do not say which group they belong to.
+		private async Task<int> MatrixRowGroupStart(Matrix m, ReportItem ri, Row r)
+		{
+			if (m is TablixPivot || m.RowGroupings == null)
+				return -1;
+			int labelledAbove = 0;
+			foreach (RowGrouping rg in m.RowGroupings.Items)
+			{
+				Grouping g = rg.DynamicRows?.Grouping;
+				if (g == null)
+					continue;
+				ReportItems header = rg.DynamicRows.ReportItems;
+				if (header != null && header.Items.Count > 0 && header.Items[0] == ri)
+					return await _map.RowGroupStart(this.r, g, labelledAbove, r).ConfigureAwait(false);
+				if (g.Label != null)
+					labelledAbove++;
+			}
+			return -1;
 		}
 
 		public void MatrixRowStart(Matrix m, int row, Row r)
@@ -1404,6 +1566,7 @@ function findObject(id) {
 			string bookmark = await m.BookmarkValue(this.r, r).ConfigureAwait(false);
 			if (bookmark != null)
 				tw.WriteLine("</div>");		
+			_map?.End();
 			return;
 		}
 
@@ -1434,6 +1597,8 @@ function findObject(id) {
 
 				relativeName = FixupRelativeName(relativeName);
 			}
+
+			await WriteDocumentMapAnchor(c, r).ConfigureAwait(false);
 
 			// Create syntax in a string buffer
 			StringWriter sw = new StringWriter();
@@ -1512,6 +1677,7 @@ function findObject(id) {
             // Create syntax in a string buffer
             StringWriter sw = new StringWriter();
 
+            await WriteDocumentMapAnchor(i, r).ConfigureAwait(false);
             string bookmark = await i.BookmarkValue(this.r, r).ConfigureAwait(false);
             if (bookmark != null)
                 sw.WriteLine("<div id=\"{0}\">", bookmark);     // we're using for css style
@@ -1640,12 +1806,15 @@ function findObject(id) {
 			else
 				color = "black";
 			
+			await WriteDocumentMapAnchor(l, r).ConfigureAwait(false);
 			tw.WriteLine(t, width, left, top, height, color);
 			return;
 		}
 
 		public async Task<bool> RectangleStart(Rdl.Rectangle rect, Row r)
 		{
+			if (_map != null)
+				await _map.BeginItem(this.r, rect, r).ConfigureAwait(false);
 			string cssName = await CssAdd(rect.Style, rect, r).ConfigureAwait(false);	// get the style name for this item
 
 			string bookmark = await rect.BookmarkValue(this.r, r).ConfigureAwait(false);
@@ -1677,6 +1846,7 @@ function findObject(id) {
 			string bookmark = await rect.BookmarkValue(this.r, r).ConfigureAwait(false);
 			if (bookmark != null)
 				tw.WriteLine("</div>"); 
+			_map?.End();
 			return;
 		}
 
@@ -1687,7 +1857,10 @@ function findObject(id) {
 
 			tw.WriteLine("<div class='{0}'>", cssName);
 
+			if (_map != null)	// what the subreport writes nests beneath its label
+				await _map.BeginItem(this.r, s, r).ConfigureAwait(false);
             await s.ReportDefn.Run(this).ConfigureAwait(false);
+			_map?.End();
 			
 			tw.WriteLine("</div>");
             return;
@@ -1697,9 +1870,11 @@ function findObject(id) {
 		}
 		public void GroupingInstanceStart(Grouping g)	// called at start for each grouping instance
 		{
+			_map?.BeginGroup(g);
 		}
 		public void GroupingInstanceEnd(Grouping g)	// called at start for each grouping instance
 		{
+			_map?.End();
 		}
 		public void GroupingEnd(Grouping g)			// called at end of grouping
 		{

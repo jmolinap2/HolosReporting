@@ -397,10 +397,8 @@ namespace Majorsilence.Reporting.Rdl
 				}
 				else if (m.IsDetails)
 				{
-					for (int i = 0; i < bits.Length; i++)
+					foreach (int i in await DetailOrder(rpt, full, bits, chain).ConfigureAwait(false))
 					{
-						if (!bits[i])
-							continue;
 						var one = new BitArray(bits.Length);
 						one[i] = true;
 						parts.Add((one, chain));
@@ -477,13 +475,13 @@ namespace Majorsilence.Reporting.Rdl
 				part[i] = true;
 			}
 
-			if (m.Sorting == null || keys.Count < 2)
+			List<SortBy> sortBy = rpt.EffectiveSort(m.Sorting, m.Grouping);	// with any interactive sort
+			if (sortBy == null || sortBy.Count == 0 || keys.Count < 2)
 			{
 				keys.Sort((a, b) => a.CompareTo(b));
 				return keys.ConvertAll(k => byKey[k]);
 			}
 
-			var sortBy = m.Sorting.Items;
 			var sortKeys = new Dictionary<string, object[]>();
 			foreach (string key in keys)
 			{
@@ -505,6 +503,96 @@ namespace Majorsilence.Reporting.Rdl
 				return a.CompareTo(b);
 			});
 			return keys.ConvertAll(k => byKey[k]);
+		}
+
+		/// <summary>
+		/// The detail rows among bits, in data order, or ordered by an interactive sort on this
+		/// tablix's detail rows (UserSort), evaluated within the instance of the groups around them.
+		/// </summary>
+		private async Task<List<int>> DetailOrder(Report rpt, Rows full, BitArray bits, Chain chain)
+		{
+			var order = new List<int>();
+			for (int i = 0; i < bits.Length; i++)
+				if (bits[i])
+					order.Add(i);
+			List<SortBy> sortBy = rpt.EffectiveSort(null, this);
+			if (sortBy == null || order.Count < 2)
+				return order;
+
+			Enter(rpt, full, bits, chain);
+			var sortKeys = new Dictionary<int, object[]>();
+			foreach (int i in order)
+			{
+				var values = new object[sortBy.Count];
+				for (int k = 0; k < sortBy.Count; k++)
+					values[k] = await sortBy[k].SortExpression.Evaluate(rpt, full.Data[i]).ConfigureAwait(false);
+				sortKeys[i] = values;
+			}
+			order.Sort((a, b) =>
+			{
+				for (int k = 0; k < sortBy.Count; k++)
+				{
+					int rc = Filter.ApplyCompare(sortBy[k].SortExpression.Expr.GetTypeCode(), sortKeys[a][k], sortKeys[b][k]);
+					if (rc != 0)
+						return sortBy[k].Direction == SortDirectionEnum.Ascending ? rc : -rc;
+				}
+				return a - b;
+			});
+			return order;
+		}
+
+		// The row groups whose instances start on a row: those in the row's chain that the row
+		// above does not share.
+		private protected override IEnumerable<(Grouping Grouping, Row Row, int LabelledAbove)>
+			RowGroupStarts(Report rpt, MatrixCellEntry[,] matrix, int iRow)
+		{
+			Chain chain = RowChainOf(matrix, iRow);
+			if (chain == null)
+				yield break;
+			Chain previous = iRow > 0 ? RowChainOf(matrix, iRow - 1) : null;
+			var above = new HashSet<BitArray>(ReferenceEqualityComparer.Instance);
+			for (Chain c = previous; c != null; c = c.Parent)
+				above.Add(c.Bits);
+
+			var outerFirst = new List<Chain>();
+			for (Chain c = chain; c != null; c = c.Parent)
+				outerFirst.Insert(0, c);
+
+			Rows full = GetFullData(rpt);
+			int labelledAbove = 0;
+			foreach (Chain c in outerFirst)
+			{
+				if (!above.Contains(c.Bits))
+				{
+					c.Rows ??= new Rows(rpt, full, 0, full.Data.Count - 1, c.Bits);
+					if (c.Rows.Data.Count > 0)
+						yield return (c.Grouping, c.Rows.Data[0], labelledAbove);
+				}
+				if (c.Grouping.Label != null)
+					labelledAbove++;
+			}
+		}
+
+		// The innermost group chain of a row: a header cell carries only the chain of its own
+		// member, an outer group's header the outer groups, so the deepest chain in the row is taken.
+		private static Chain RowChainOf(MatrixCellEntry[,] matrix, int iRow)
+		{
+			Chain deepest = null;
+			int deepestLength = 0;
+			for (int iCol = 0; iCol < matrix.GetLength(1); iCol++)
+			{
+				if (matrix[iRow, iCol] is not CellEntry ce || ce.RowChain == null)
+					continue;
+				int length = 0;
+				for (Chain c = ce.RowChain; c != null; c = c.Parent)
+					length++;
+				if (length > deepestLength)
+				{
+					deepest = ce.RowChain;
+					deepestLength = length;
+				}
+			}
+			return deepest;
 		}
 
 		private protected override void SetGroupingValues(Report rpt, MatrixCellEntry mce)

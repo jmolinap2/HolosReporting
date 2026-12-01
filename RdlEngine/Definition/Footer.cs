@@ -69,10 +69,11 @@ namespace Majorsilence.Reporting.Rdl
 
 			Page p = pgs.CurrentPage;
 			float height = await HeightOfRows(pgs, row).ConfigureAwait(false);
-			if (TallerThanPage(pgs, height))
+			if (TallerThanPage(pgs, height) || !OwnerTable.KeepsFooterRowsTogether)
 			{
-				// A footer that cannot fit on any one page is not moved as a whole: each row
-				// that does not fit what is left of the page starts the next one.
+				// A footer that cannot fit on any one page is not moved as a whole, nor is one of a
+				// table that does not keep its footers' rows together: each row that does not fit
+				// what is left of the page starts the next one.
 				for (int i = 0; i < _TableRows.Items.Count - _BottomRows; i++)
 				{
 					TableRow tr = _TableRows.Items[i];
@@ -85,6 +86,7 @@ namespace Majorsilence.Reporting.Rdl
 						await OwnerTable.RunPageHeader(pgs, row, false, null).ConfigureAwait(false);
 						await tr.HeightOfRow(pgs, row).ConfigureAwait(false);
 					}
+					await _TableRows.PlaceAtBottom(pgs, row, i, _TableRows.Items.Count - _BottomRows).ConfigureAwait(false);
 					await tr.RunPage(pgs, row).ConfigureAwait(false);
 				}
 				return;
@@ -121,6 +123,8 @@ namespace Majorsilence.Reporting.Rdl
 			{
 				TableRow tr = _TableRows.Items[i];
                 await tr.HeightOfRow(pgs, row).ConfigureAwait(false);	// sets the height the row is drawn at
+				if (end == _TableRows.Items.Count - _BottomRows)
+					await _TableRows.PlaceAtBottom(pgs, row, i, end).ConfigureAwait(false);
                 await tr.RunPage(pgs, row).ConfigureAwait(false);
 			}
 		}

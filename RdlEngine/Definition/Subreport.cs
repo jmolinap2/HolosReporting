@@ -148,7 +148,22 @@ namespace Majorsilence.Reporting.Rdl
         // How far the container (a Rectangle) shifts the subreport right of the report margin
         internal float ContainerOffset { get; private set; }
 
+        internal override bool IsDocumentMapContainer => true;
+
         async override internal Task RunPage(Pages pgs, Row row)
+        {
+        	int documentMap = await BeginDocumentMap(pgs.Report, row).ConfigureAwait(false);
+        	try
+        	{
+        		await RunPageContents(pgs, row).ConfigureAwait(false);
+        	}
+        	finally
+        	{
+        		EndDocumentMap(pgs.Report, documentMap);
+        	}
+        }
+
+        private async Task RunPageContents(Pages pgs, Row row)
 		{
 			Report r = pgs.Report;
 			if (await IsHidden(r, row).ConfigureAwait(false))
@@ -220,9 +235,27 @@ namespace Majorsilence.Reporting.Rdl
                 //
                 Page startPage = pgs.CurrentPage;
                 int firstItem = startPage.Count;
+                bool firstPageOnly = FirstPageOnlyOf(Custom);
+                int[] laterCounts = firstPageOnly ? pgs.CountsAfter(startPage) : null;
                 float designedBottom = startPage.YOffset + (Height == null ? 0 : Height.Points);
                 await r.ReportDefinition.Body.RunPage(pgs).ConfigureAwait(false);		// create a the subreport items
+                if (firstPageOnly && pgs.CurrentPage != startPage)
+                {
+                    pgs.CutBackTo(startPage, laterCounts);
+                    // A subreport cut at the foot of the page reaches the foot of the page: a
+                    // frame around it is drawn down to there, not to the last thing that fitted.
+                    // An empty box of that height stands for the room the cut rows had.
+                    float top = designedBottom - (Height == null ? 0 : Height.Points);
+                    var room = new PageRectangle { H = Math.Max(0, pgs.BottomOfPage - top), SI = new StyleInfo() };
+                    startPage.AddObject(room);
+                    room.X = 0;
+                    room.Y = top;       // AddObject moves an item by the page's offset
+                }
                 yOffset = pgs.CurrentPage.YOffset;
+                // A table row that holds the subreport ends no higher than its tables, lists
+                // and matrixes do. What else it drew the row counts for itself, the text and
+                // images and not the lines and boxes (TableRow.RunPageRow).
+                pgs.CurrentPage.SubreportEnd = Math.Max(pgs.CurrentPage.SubreportEnd, yOffset);
                 if (pgs.CurrentPage == startPage)
                     yOffset = Math.Max(yOffset, BottomOfItems(startPage, firstItem, designedBottom));
             }
@@ -255,6 +288,23 @@ namespace Majorsilence.Reporting.Rdl
 
 			SetPagePositionEnd(pgs, yOffset);
 		}
+
+        // <Custom><FirstPageOnly>true</FirstPageOnly></Custom> asks that the subreport print what
+        // fits on the page it starts on and no more: where its content would go on to another
+        // page, what it put there is dropped and the report carries on from the page it started
+        // on. It is for a subreport in a band that has a fixed place on the page, such as one
+        // standing in for a page footer, which has no next page to continue on.
+        private static bool FirstPageOnlyOf(Custom custom)
+        {
+            if (custom == null)
+                return false;
+            foreach (XmlNode xNode in custom.CustomXmlNode.ChildNodes)
+            {
+                if (xNode.Name == "FirstPageOnly")
+                    return string.Equals(xNode.InnerText.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
+        }
 
         // Where a subreport ends on its own page: at the lowest bottom of what it drew there, and
         // no higher than its designed bottom. A table, list or matrix moves the page's offset on

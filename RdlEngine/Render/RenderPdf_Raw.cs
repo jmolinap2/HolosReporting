@@ -66,6 +66,13 @@ namespace Majorsilence.Reporting.Rdl
         {
             _security  = security;
             _signature = signature;
+
+            // PDF/A forbids encryption. Majorsilence.Pdf only finds out when the document is saved,
+            // after every page has been rendered, so the combination is refused here.
+            if (security != null && report.PdfConformance != PdfConformance.None)
+                throw new InvalidOperationException(
+                    $"Report.PdfConformance is {report.PdfConformance}, and PDF/A cannot be encrypted. " +
+                    "Render without PDF security or set Report.PdfConformance to None.");
         }
 
         // ── RenderBase abstract implementations ───────────────────────────────
@@ -88,6 +95,7 @@ namespace Majorsilence.Reporting.Rdl
             var shaper = HarfBuzzTextShaper.Instance;
             if (shaper != null) _doc.WithTextShaper(shaper);
 
+            if (r.PdfConformance != PdfConformance.None) _doc.WithConformance(r.PdfConformance);
             if (_security  != null) _doc.WithSecurity(_security);
             if (_signature != null) _doc.WithSignature(_signature);
         }
@@ -101,6 +109,10 @@ namespace Majorsilence.Reporting.Rdl
 
         protected internal override void AfterProcessPage() { }
         protected internal override void AddBookmark(PageText pt) { }
+
+        // The document map becomes the PDF outline (the bookmarks panel).
+        protected internal override void AddDocumentMapLabel(string label, int level, float y)
+            => _currentPage.AddBookmark(label, y, level);
 
         // ── lines ─────────────────────────────────────────────────────────────
 
@@ -862,8 +874,8 @@ namespace Majorsilence.Reporting.Rdl
                     return "Courier New";
 
                 case "symbol":                               return "Symbol";
-                case "zapfdingbats": case "wingdings": case "wingding":
-                    return "ZapfDingbats";
+                case "zapfdingbats":                         return "ZapfDingbats";
+                case "wingdings": case "wingding":           return "Wingdings";
 
                 default: return face;
             }
@@ -910,6 +922,11 @@ namespace Majorsilence.Reporting.Rdl
                 case "Symbol":
                 case "ZapfDingbats":
                     return null; // handled as standard Type-1 below
+
+                // Wingdings itself where it is installed: its glyphs are its own, and the
+                // standard dingbats font has other pictures at the same characters.
+                case "Wingdings":
+                    return registry.Contains("Wingdings") ? "Wingdings" : null;
 
                 default:
                     // The font itself, when it is there. A metric-compatible substitute is for
@@ -1005,9 +1022,13 @@ namespace Majorsilence.Reporting.Rdl
             if (registryFamily != null)
                 return baseStyle.WithFamily(registryFamily);
 
+            // PDF/A requires every font to be embedded, and the standard Type-1 fonts below are not.
+            if (base.Report().PdfConformance != PdfConformance.None)
+                return baseStyle.WithFamily(EmbeddedStandIn(_fontRegistry, face));
+
             // Symbol and ZapfDingbats have no TTF equivalent — use standard Type-1
             if (face == "Symbol")       return baseStyle.WithFamily("Symbol");
-            if (face == "ZapfDingbats") return baseStyle.WithFamily("ZapfDingbats");
+            if (face == "ZapfDingbats" || face == "Wingdings") return baseStyle.WithFamily("ZapfDingbats");
 
             // Final fallback: standard Helvetica Type-1 (no embedding, WinAnsi only)
             string helvName = bold && italic ? "Helvetica-BoldOblique"
@@ -1015,6 +1036,33 @@ namespace Majorsilence.Reporting.Rdl
                             : italic         ? "Helvetica-Oblique"
                                              : "Helvetica";
             return baseStyle.WithFamily(helvName);
+        }
+
+        /// <summary>
+        /// The registered family a face is drawn in under PDF/A where it would otherwise be drawn in
+        /// a standard Type-1 font: the Symbol or dingbats font itself when it is installed, the
+        /// bundled Liberation Sans (metric-compatible with Helvetica) for any other face.
+        /// </summary>
+        internal static string EmbeddedStandIn(FontRegistry registry, string face)
+        {
+            string[] candidates = face switch
+            {
+                "Symbol"       => new[] { "Symbol" },
+                "ZapfDingbats" => new[] { "ZapfDingbats", "Zapf Dingbats", "ZapfDingbatsITC" },
+                "Wingdings"    => new[] { "Wingdings" },
+                _              => new[] { "LiberationSans", "Arial" },
+            };
+            foreach (string family in candidates)
+                if (registry.Contains(family)) return family;
+
+            // A symbol font's characters stand for its own pictures, so another font would draw
+            // other text; and with no font found at all nothing can be embedded.
+            throw new InvalidOperationException(
+                $"Report.PdfConformance requires every font to be embedded, but no installed font can draw '{face}'" +
+                (candidates[0] == "LiberationSans"
+                    ? " (the bundled fonts were not found). "
+                    : $": install the {face} font, or use another font in the report. ") +
+                "Set Report.PdfConformance to None to draw it in a standard font that is not embedded.");
         }
 
         // ── private drawing helpers ───────────────────────────────────────────

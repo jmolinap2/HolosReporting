@@ -51,6 +51,7 @@ namespace Majorsilence.Reporting.Rdl
 								// should render as an element or attribute: Auto (Default)
 								// Auto uses the setting on the Report element.
 		bool _IsToggle;		// Textbox is used to toggle a detail row
+		UserSort _UserSort;	// the user can sort by clicking it (interactive sort)
 		List<Visibility> _ToggleTargets;	// the Visibility of every item naming this textbox as its ToggleItem
 		Expression[] _ToggleScope;	// the group expressions telling one instance of this textbox from another
 		bool _ToggleScopeByRow;	//   and when the instances are rows rather than groups
@@ -97,6 +98,9 @@ namespace Majorsilence.Reporting.Rdl
 						break;
 					case "dataelementstyle":
 						_DataElementStyle = Majorsilence.Reporting.Rdl.DataElementStyle.GetStyle(xNodeLoop.InnerText, OwnerReport.rl);
+						break;
+					case "usersort":
+						_UserSort = new UserSort(r, this, xNodeLoop);
 						break;
 					default:
 						if (ReportItemElement(xNodeLoop))	// try at ReportItem level
@@ -195,6 +199,13 @@ namespace Majorsilence.Reporting.Rdl
 			if (_ToggleImage != null)
                 await _ToggleImage.FinalPass().ConfigureAwait(false);
 
+			if (_UserSort != null)
+			{
+				OwnerReport.UserSorts ??= new List<UserSort>();
+				if (!OwnerReport.UserSorts.Contains(_UserSort))
+					OwnerReport.UserSorts.Add(_UserSort);	// its final pass is the report's last
+			}
+
 			if (_HideDuplicates != null)
 			{
 				object o = OwnerReport.LUAggrScope[_HideDuplicates];
@@ -276,7 +287,7 @@ namespace Majorsilence.Reporting.Rdl
 
 			tbr.RunCount++;		// Increment the run count
 
-            bool bHidden = await IsHidden(r, row).ConfigureAwait(false);
+            bool bHidden = !HiddenByPageLater && await IsHidden(r, row).ConfigureAwait(false);
 
 			SetPagePositionBegin(pgs);
 
@@ -355,13 +366,17 @@ namespace Majorsilence.Reporting.Rdl
             if (_ToggleTargets != null && !bHidden)
                 await SetPageToggle(r, pt, row).ConfigureAwait(false);
 
+            if (_UserSort != null && !bHidden)
+            {   // a sort header: the viewer draws its direction and sorts on a click
+                pt.UserSortKey = _UserSort.Key;
+                pt.UserSortDirection = r.UserSortDirectionOf(pt.UserSortKey);
+            }
+
             // Hidden objects don't affect the current page?
             if (!bHidden)
             {
                 // Force page break if it doesn't fit on a page
-                if (this.IsInBody &&                         // Only force page when object directly in body
-                    pgs.CurrentPage.YOffset + pt.Y + pt.H >= pgs.BottomOfPage && // running off end of page
-                    !pgs.CurrentPage.IsEmpty())                             // if page is already empty don't force new
+                if (this.BreaksPageToFit(pgs, pt.Y, pt.H))
                 {	// force page break if it doesn't fit on the page
                     pgs.NextOrNew();
                     pgs.CurrentPage.YOffset = OwnerReport.TopOfPage;
@@ -383,6 +398,8 @@ namespace Majorsilence.Reporting.Rdl
                     p.AddObject(pt);
                     if (_TotalPagesLater && !bDup && !html)
                         pgs.AddTotalPagesText(this, pt, row);
+                    if (HiddenByPageLater)
+                        pgs.AddHiddenByPage(this, pt, row);
                 }
                 if (!bDup)
                 {
@@ -830,7 +847,7 @@ namespace Majorsilence.Reporting.Rdl
 		{	// normally only called when CanGrow is true
 			float height;
 
-			if (await IsHidden(rpt, row).ConfigureAwait(false))
+			if (!HiddenByPageLater && await IsHidden(rpt, row).ConfigureAwait(false))
 				return 0;
 
 			object o = TryEvaluate(rpt, row, out object value) ? value : await Evaluate(rpt, row).ConfigureAwait(false);
@@ -928,8 +945,8 @@ namespace Majorsilence.Reporting.Rdl
 			set {  _Value = value; }
 		}
 
-		// A tall textbox is only carried over to following pages when it sits directly in the body
-		// or is a row of a list, which carries on below the text.
+		// A tall textbox is only carried over to following pages when it is in the body's flow,
+		// directly or in rectangles there, or is a row of a list, which carries on below the text.
 		private bool CanSplitAcrossPages
 		{
 			get { return this.IsInBody || this.Parent.Parent is List; }
@@ -1091,6 +1108,11 @@ namespace Majorsilence.Reporting.Rdl
 			bool initiallyHidden = await _ToggleTargets[0].IsInitiallyHidden(r, row).ConfigureAwait(false);
 			pt.ToggleKey = key;
 			pt.ToggleExpanded = initiallyHidden == r.IsToggled(key);
+		}
+
+		internal UserSort UserSort
+		{
+			get { return _UserSort; }
 		}
 
 		internal int RunCount(Report rpt)

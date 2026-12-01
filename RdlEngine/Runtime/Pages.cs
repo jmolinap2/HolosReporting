@@ -4,6 +4,7 @@ using Majorsilence.Reporting.RdlEngine.Resources;
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Majorsilence.Forms.Drawing;
 using System.Drawing;  // value types (Color, Point, Size, Rectangle, ...) come from System.Drawing.Primitives
@@ -51,6 +52,7 @@ namespace Majorsilence.Reporting.Rdl
 
         public void AddPage(Page p)
         {
+            p.Owner = this;
             _pages.Add(p);
             _currentPage = p;
         }
@@ -175,6 +177,70 @@ namespace Majorsilence.Reporting.Rdl
             _totalPagesTexts = null;
         }
 
+        // Body items whose Hidden reads the page number or the page count, with what each drew
+        // and the row it was run for.
+        List<(ReportItem Item, PageItem Drawn, Row Row)> _hiddenByPage;
+
+        internal void AddHiddenByPage(ReportItem item, PageItem drawn, Row row)
+        {
+            if (_hiddenByPage == null)
+                _hiddenByPage = new List<(ReportItem, PageItem, Row)>();
+            _hiddenByPage.Add((item, drawn, row));
+        }
+
+        /// <summary>
+        /// Works out, with the page count, each body item whose Hidden reads the page number or
+        /// the page count, on the page it was drawn on, and takes it off that page if it is
+        /// hidden there: totals shown on the last page only, a note on every page but the first.
+        /// What was taken off its page again, as when rows are moved to the next page, is left
+        /// alone.
+        /// </summary>
+        internal async Task RunHiddenByPage()
+        {
+            if (_hiddenByPage == null)
+                return;
+            var placed = new HashSet<PageItem>();
+            foreach (Page p in _pages)
+                foreach (PageItem pi in p)
+                    placed.Add(pi);
+            foreach (var (item, drawn, row) in _hiddenByPage)
+            {
+                if (!placed.Contains(drawn))
+                    continue;
+                SetPageGlobals(drawn.Page);
+                if (await item.IsHidden(Report, row).ConfigureAwait(false))
+                    drawn.Page.RemoveObject(drawn);
+            }
+            _hiddenByPage = null;
+        }
+
+        /// <summary>
+        /// The document map of the report: every document-map label (<c>Label</c> or
+        /// <c>DocumentMapLabel</c>) of the report items and group instances laid out, in report
+        /// order, with the page and position of the item each points at. Empty when the report
+        /// has no labels.
+        /// </summary>
+        public IReadOnlyList<DocumentMapEntry> GetDocumentMap()
+        {
+            var entries = new List<DocumentMapEntry>();
+            for (int i = 0; i < _pages.Count; i++)
+                foreach (PageItem pi in ItemsInReportOrder(_pages[i]))
+                    foreach (DocumentMapLabel l in pi.DocumentMapLabels)
+                        entries.Add(new DocumentMapEntry(l.Label, l.Level, i, pi.X, pi.Y));
+            return entries;
+        }
+
+        // The items of a page that carry document-map labels, in the order they were laid out
+        // (SortPageItems puts them in drawing order, by ZIndex).
+        internal static List<PageItem> ItemsInReportOrder(Page p)
+        {
+            var items = new List<PageItem>();
+            foreach (PageItem pi in p)
+                if (pi.DocumentMapLabels.Count > 0)
+                    items.Add(pi);
+            return items.OrderBy(pi => pi.ItemNumber).ToList();     // stable: items inserted first share a number
+        }
+
         public void SortPageItems()
         {
             foreach (Page p in this)
@@ -253,6 +319,31 @@ namespace Majorsilence.Reporting.Rdl
         {
             get { return _PageWidth; }
             set { _PageWidth = value; }
+        }
+
+        // How many items each page after the given one holds, for CutBackTo.
+        internal int[] CountsAfter(Page p)
+        {
+            int[] counts = new int[_pages.Count - p.PageNumber];
+            for (int i = 0; i < counts.Length; i++)
+                counts[i] = _pages[p.PageNumber + i].Count;
+            return counts;
+        }
+
+        // Takes back what was put on the pages after the given one since CountsAfter was read:
+        // pages added since are removed, pages that were there keep the items they had, and the
+        // given page is the current one again.
+        internal void CutBackTo(Page p, int[] countsAfter)
+        {
+            int keep = p.PageNumber + countsAfter.Length;
+            while (_pages.Count > keep)
+                _pages.RemoveAt(_pages.Count - 1);
+            for (int i = 0; i < countsAfter.Length; i++)
+                _pages[p.PageNumber + i].RemoveObjectsFrom(countsAfter[i]);
+            _currentPage = p;
+            Report.PageNumber = LogicalPageNumber(p);
+            Report.OverallPageNumber = p.PageNumber;
+            Report.PageName = p.PageName;
         }
 
         public void RemoveLastPage()

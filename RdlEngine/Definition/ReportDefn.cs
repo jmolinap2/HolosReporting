@@ -349,6 +349,11 @@ namespace Majorsilence.Reporting.Rdl
                 await _EmbeddedImages.FinalPass().ConfigureAwait(false);
 			if (_Language != null)
                 await _Language.FinalPass().ConfigureAwait(false);
+			// Last: a UserSort's expression is parsed in a group or data region that may be
+			// anywhere in the report, which has to have had its own final pass.
+			if (UserSorts != null)
+				foreach (UserSort us in UserSorts)
+					await us.FinalPass().ConfigureAwait(false);
 
             _DataCache.TrimExcess();	// reduce size of array of expressions that cache data
 			return;
@@ -482,6 +487,7 @@ namespace Majorsilence.Reporting.Rdl
 			pgs.AddPage(new Page(1));
 			Report rpt = pgs.Report;
 			rpt.PageNumber = rpt.TotalPages = rpt.OverallPageNumber = rpt.OverallTotalPages = 1;
+			rpt.ResetDocumentMap();
 			rpt.PageName = null;
 			if (_InitialPageName != null)
 				pgs.SetPageName(await _InitialPageName.EvaluateString(rpt, null).ConfigureAwait(false));
@@ -496,10 +502,12 @@ namespace Majorsilence.Reporting.Rdl
 
                 // Create all the pages
                 await _Body.RunPage(pgs).ConfigureAwait(false);
+				pgs.Report.EndDocumentMapBody();	// the page header and footer are not in the document map
 
  				if (pgs.LastPage.IsEmpty()&& pgs.PageCount > 1)	// get rid of extraneous pages which
 					pgs.RemoveLastPage();			//   can be caused by region page break at end
-				await pgs.RunTotalPagesTexts().ConfigureAwait(false);	// the page count is known now
+				await pgs.RunHiddenByPage().ConfigureAwait(false);	// the page count is known now
+				await pgs.RunTotalPagesTexts().ConfigureAwait(false);
 
 				// Now create the headers and footers for all the pages (as needed)
 				if (_PageHeader != null)
@@ -902,6 +910,15 @@ namespace Majorsilence.Reporting.Rdl
 			get {return _OverwriteInSubreport;}
 			set {_OverwriteInSubreport = value;}
 		}
+
+		/// <summary>
+		/// The interactive sorts (UserSort) on each level they sort: a Grouping, or a data region
+		/// for its detail rows. Filled in the final pass; null when the report has none.
+		/// </summary>
+		internal Dictionary<ReportLink, List<UserSortBinding>> UserSortBindings { get; set; }
+
+		/// <summary>The textboxes' UserSorts, given their final pass after everything else's.</summary>
+		internal List<UserSort> UserSorts { get; set; }
 
 		/// <summary>The report was parsed with RDLParser.NativeTablix; its subreports are too.</summary>
 		internal bool NativeTablix { get; set; }

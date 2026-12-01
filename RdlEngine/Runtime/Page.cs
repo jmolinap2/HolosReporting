@@ -35,6 +35,14 @@ namespace Majorsilence.Reporting.Rdl
 			get { return _items.Count; }
 		}
 
+		// Removes the items from the given index on.
+		internal void RemoveObjectsFrom(int index)
+		{
+			if (index < _items.Count)
+				_items.RemoveRange(index, _items.Count - index);
+			_emptyItems = Math.Min(_emptyItems, _items.Count);
+		}
+
 		public void InsertObject(PageItem pi)
 		{
 			AddObjectInternal(pi);
@@ -47,9 +55,15 @@ namespace Majorsilence.Reporting.Rdl
 			_items.Add(pi);
 		}
 
+		internal void RemoveObject(PageItem pi)
+		{
+			_items.Remove(pi);
+		}
+
 		private void AddObjectInternal(PageItem pi)
 		{
 			pi.Page = this;
+			Owner?.Report.TakePendingDocumentMap(pi);
 			pi.ItemNumber = _items.Count;
 			if (_items.Count == 0)
 				_lastZIndex = pi.ZIndex;
@@ -85,6 +99,9 @@ namespace Majorsilence.Reporting.Rdl
 			}
 		}
 
+		// The pages this page belongs to; set by Pages.AddPage.
+		internal Pages Owner { get; set; }
+
 		public bool IsEmpty()
 		{
 			return _items.Count > _emptyItems ? false : true;
@@ -115,6 +132,11 @@ namespace Majorsilence.Reporting.Rdl
 		{
 			return _beneath != null && _beneath.Contains(pi);
 		}
+
+		// The lowest point the tables, lists and matrixes of a subreport run on the page ended
+		// at, since a table row last set it aside (TableRow.RunPageRow): below whatever they
+		// drew by the blank foot of a last row. float.MinValue when none has.
+		internal float SubreportEnd { get; set; } = float.MinValue;
 
 		public void SortPageItems()
 		{

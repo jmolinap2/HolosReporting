@@ -544,10 +544,12 @@ namespace Majorsilence.Reporting.Rdl
 
                 // Create all the pages
                 await _Report.Body.RunPage(pgs).ConfigureAwait(false);
+				EndDocumentMapBody();		// the page header and footer are not in the document map
 
 				if (pgs.LastPage.IsEmpty() && pgs.PageCount > 1) // get rid of extraneous pages which
 					pgs.RemoveLastPage();			//   can be caused by region page break at end
-				await pgs.RunTotalPagesTexts().ConfigureAwait(false);	// the page count is known now
+				await pgs.RunHiddenByPage().ConfigureAwait(false);	// the page count is known now
+				await pgs.RunTotalPagesTexts().ConfigureAwait(false);
 
 				// Now create the headers and footers for all the pages (as needed)
 				if (_Report.PageHeader != null)
@@ -614,6 +616,20 @@ namespace Majorsilence.Reporting.Rdl
 		{
 			get { return _Report.Author; }
 		}
+
+		/// <summary>
+		/// The PDF/A conformance level of the PDF this report renders to; <see cref="Majorsilence.Pdf.PdfConformance.None"/>
+		/// (the default) leaves the PDF as before. A conformance level cannot be combined with PDF security.
+		/// </summary>
+		public Majorsilence.Pdf.PdfConformance PdfConformance { get; set; } = Majorsilence.Pdf.PdfConformance.None;
+
+		/// <summary>
+		/// When true, HTML output (<see cref="OutputPresentationType.HTML"/>, ASPHTML and MHTML) starts
+		/// with a table of contents: a nested list of links to the report items and group instances
+		/// that have a document-map label (Label, or DocumentMapLabel in RDL 2008+). False (the
+		/// default) leaves the HTML as before. Nothing is written when the report has no labels.
+		/// </summary>
+		public bool HtmlDocumentMap { get; set; }
 
 		public string CSS
 		{
